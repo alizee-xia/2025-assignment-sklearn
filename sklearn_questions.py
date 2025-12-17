@@ -59,6 +59,9 @@ from sklearn.model_selection import BaseCrossValidator
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
 from sklearn.metrics.pairwise import pairwise_distances
+from sklearn.utils.multiclass import check_classification_targets
+from pandas.api.types import is_datetime64_any_dtype
+from collections import Counter
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
@@ -82,6 +85,12 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        check_classification_targets(y)
+        X, y = validate_data(self, X, y, dtype=np.float64)
+        self.X_ = X
+        self.y_ = y
+        self.classes_ = np.unique(y)
+        self.n_features_in_ = X.shape[1]
         return self
 
     def predict(self, X):
@@ -97,7 +106,17 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False, dtype=np.float64)
+
+        distances = pairwise_distances(X, self.X_)
+        neigh_ind = np.argsort(distances, axis=1)[:, : self.n_neighbors]
+        neigh_labels = self.y_[neigh_ind]
+
+        y_pred = np.empty(neigh_labels.shape[0], dtype=self.y_.dtype)
+        for i in range(neigh_labels.shape[0]):
+            counts = Counter(neigh_labels[i])
+            y_pred[i] = counts.most_common(1)[0][0]
         return y_pred
 
     def score(self, X, y):
@@ -115,7 +134,14 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False)
+        if len(y) != X.shape[0]:
+            raise ValueError(
+                f"Found input variables with inconsistent numbers of samples: "
+                f"[{X.shape[0]}, {len(y)}]"
+            )
+        return (self.predict(X) == y).mean()
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +181,22 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        if self.time_col == "index":
+            time = X.index
+        else:
+            if self.time_col not in X.columns:
+                raise ValueError(
+                    f"time_col='{self.time_col}' not in columns: "
+                    f"{list(X.columns)}"
+                )
+            time = X[self.time_col]
+
+        if not is_datetime64_any_dtype(time):
+            raise ValueError("time column must be datetime")
+
+        months = pd.Series(time).dt.to_period("M").unique()
+        months = sorted(months)
+        return max(0, len(months) - 1)
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +218,29 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        if self.time_col == "index":
+            time = X.index
+        else:
+            if self.time_col not in X.columns:
+                raise ValueError(
+                    f"time_col='{self.time_col}' not in columns: "
+                    f"{list(X.columns)}"
+                )
+            time = X[self.time_col]
+        if not is_datetime64_any_dtype(time):
+            raise ValueError("time column must be datetime")
 
-        n_samples = X.shape[0]
-        n_splits = self.get_n_splits(X, y, groups)
-        for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
-            yield (
-                idx_train, idx_test
-            )
+        df = pd.DataFrame(
+            {
+                "idx": np.arange(len(X)),
+                "time": pd.Series(time).values,
+            }
+        )
+
+        df["month"] = df["time"].astype("datetime64[ns]").astype("period[M]")
+        months = sorted(df["month"].unique())
+
+        for i in range(len(months) - 1):
+            train_idx = df.loc[df["month"] == months[i], "idx"].values
+            test_idx = df.loc[df["month"] == months[i + 1], "idx"].values
+            yield train_idx, test_idx
